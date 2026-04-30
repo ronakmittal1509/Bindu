@@ -31,29 +31,27 @@ SUPPORTED_PAYMENT_SCHEME = "exact"
 
 # -------------------- 🔐 Replay Protection --------------------
 _REPLAY_CACHE: Dict[str, float] = {}
-_REPLAY_TTL_SECONDS = 600
-
-
-def _cleanup_replay_cache() -> None:
-    """Remove expired replay entries."""
-    now = time.time()
-    expired = [k for k, v in _REPLAY_CACHE.items() if v < now]
-    for k in expired:
-        _REPLAY_CACHE.pop(k, None)
 
 
 def _is_replay(nonce_key: str) -> bool:
-    """Check and record nonce usage."""
+    """Check if nonce already used WITHOUT mutating cache."""
     now = time.time()
 
-    if len(_REPLAY_CACHE) > 1000:
-        _cleanup_replay_cache()
+    expiry = _REPLAY_CACHE.get(nonce_key)
 
-    if nonce_key in _REPLAY_CACHE:
+    if expiry is None:
+        return False
+
+    if expiry > now:
         return True
 
-    _REPLAY_CACHE[nonce_key] = now + _REPLAY_TTL_SECONDS
+    _REPLAY_CACHE.pop(nonce_key, None)
     return False
+
+
+def _mark_nonce_used(nonce_key: str, expires_at: float) -> None:
+    """Mark nonce as used AFTER successful validation."""
+    _REPLAY_CACHE[nonce_key] = expires_at
 
 
 # -------------------- Middleware --------------------
@@ -164,27 +162,42 @@ class X402Middleware(BaseHTTPMiddleware):
 
             auth = payment_payload.payload.authorization
 
-            # 🔐 Replay protection
+            # 🔐 Replay protection (CHECK ONLY)
             nonce = getattr(auth, "nonce", None)
             payer = getattr(auth, "from_", None)
 
+            nonce_key = None
+
             if nonce and payer:
-                key = f"{nonce}:{payer}"
-                if _is_replay(key):
+                nonce_key = f"{nonce}:{payer}"
+
+                if _is_replay(nonce_key):
                     return False, "Replay attack detected"
 
+            # ✅ Validate amount
             payment_value = int(auth.value)
             required_value = int(payment_requirements.max_amount_required)
 
             if payment_value < required_value:
                 return False, "Insufficient amount"
 
+            # ✅ Validate network
             if payment_payload.network != payment_requirements.network:
                 return False, "Network mismatch"
 
+            # ✅ Check RPC connection
             w3, _ = self._get_web3_connection(payment_payload.network)
             if w3 is None:
                 return False, "Network unavailable"
+
+            # 🔥 Mark nonce used AFTER success
+            if nonce_key:
+                expires_at = getattr(auth, "validBefore", None)
+
+                if expires_at:
+                    _mark_nonce_used(nonce_key, float(expires_at))
+                else:
+                    _mark_nonce_used(nonce_key, time.time() + 600)
 
             return True, None
 
