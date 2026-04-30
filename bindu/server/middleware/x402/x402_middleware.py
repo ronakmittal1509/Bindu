@@ -32,31 +32,7 @@ PROTECTED_METHOD = "POST"
 SUPPORTED_X402_VERSION = 1
 SUPPORTED_PAYMENT_SCHEME = "exact"
 
-# -------------------- 🔐 Replay Protection --------------------
-_REPLAY_CACHE: Dict[str, float] = {}
 
-
-def _is_replay(nonce_key: str) -> bool:
-    """Check if nonce already used WITHOUT mutating cache."""
-    now = time.time()
-    expiry = _REPLAY_CACHE.get(nonce_key)
-
-    if expiry is None:
-        return False
-
-    if expiry > now:
-        return True
-
-    _REPLAY_CACHE.pop(nonce_key, None)
-    return False
-
-
-def _mark_nonce_used(nonce_key: str, expires_at: float) -> None:
-    """Mark nonce as used AFTER successful validation."""
-    _REPLAY_CACHE[nonce_key] = expires_at
-
-
-# -------------------- Middleware --------------------
 class X402Middleware(BaseHTTPMiddleware):
     """Middleware enforcing x402 payment validation."""
 
@@ -76,6 +52,9 @@ class X402Middleware(BaseHTTPMiddleware):
         self._payment_requirements = payment_requirements
         self.protected_path = PROTECTED_PATH
         self._web3_connections: dict[str, Web3] = {}
+
+        # ✅ FIX: instance-level nonce store
+        self._used_nonces: Dict[str, float] = {}
 
     def _get_web3_connection(self, network: str):
         """Get Web3 connection with RPC fallback support."""
@@ -98,7 +77,6 @@ class X402Middleware(BaseHTTPMiddleware):
 
             except Exception as e:
                 last_error = str(e)
-                continue
 
         return None, last_error or "All RPCs failed"
 
@@ -111,6 +89,7 @@ class X402Middleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
+        # ❌ DO NOT FAIL OPEN (important fix preserved)
         try:
             body = await request.body()
             data = json.loads(body.decode("utf-8"))
@@ -127,7 +106,7 @@ class X402Middleware(BaseHTTPMiddleware):
                 return await call_next(request)
 
         except Exception:
-            return await call_next(request)
+            return self._create_402_response("Invalid request body")
 
         payment_header = request.headers.get("X-PAYMENT", "")
         if not payment_header:
@@ -149,7 +128,7 @@ class X402Middleware(BaseHTTPMiddleware):
         if not valid:
             return self._create_402_response(reason or "Invalid payment")
 
-        # ✅ Attach full payment context (critical for settlement)
+        # ✅ Required for settlement
         request.state.payment_payload = payment_payload
         request.state.payment_requirements = selected
         request.state.verify_response = VerifyResponse(
@@ -157,8 +136,7 @@ class X402Middleware(BaseHTTPMiddleware):
             invalid_reason=None,
         )
 
-        response = await call_next(request)
-        return response
+        return await call_next(request)
 
     async def _validate_payment_manually(
         self,
@@ -177,8 +155,9 @@ class X402Middleware(BaseHTTPMiddleware):
                 return False, "Missing authorization"
 
             auth = payment_payload.payload.authorization
+            now = time.time()
 
-            # 🔐 Replay protection (CHECK ONLY)
+            # 🔐 Replay protection (instance-based)
             nonce = getattr(auth, "nonce", None)
             payer = getattr(auth, "from_", None)
 
@@ -187,7 +166,8 @@ class X402Middleware(BaseHTTPMiddleware):
             if nonce and payer:
                 nonce_key = f"{nonce}:{payer}"
 
-                if _is_replay(nonce_key):
+                expiry = self._used_nonces.get(nonce_key)
+                if expiry and expiry > now:
                     return False, "Replay attack detected"
 
             # ✅ Validate amount
@@ -201,21 +181,26 @@ class X402Middleware(BaseHTTPMiddleware):
             if payment_payload.network != payment_requirements.network:
                 return False, "Network mismatch"
 
-            # ✅ Check RPC connectivity
+            # ✅ Check RPC
             w3, _ = self._get_web3_connection(payment_payload.network)
             if w3 is None:
                 return False, "Network unavailable"
 
-            # 🔥 Mark nonce used AFTER successful validation
+            # 🔥 Mark nonce AFTER success
             if nonce_key:
                 expires_at = getattr(auth, "validBefore", None)
 
                 if expires_at:
-                    _mark_nonce_used(nonce_key, float(expires_at))
+                    expires_at = float(expires_at)
+
+                    # ✅ CRITICAL FIX: reject expired auth
+                    if expires_at <= now:
+                        return False, "Authorization expired"
+
+                    self._used_nonces[nonce_key] = expires_at
                 else:
-                    _mark_nonce_used(
-                        nonce_key,
-                        time.time() + app_settings.x402.replay_ttl_seconds,
+                    self._used_nonces[nonce_key] = (
+                        now + app_settings.x402.replay_ttl_seconds
                     )
 
             return True, None
