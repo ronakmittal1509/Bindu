@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Tuple
+from typing import Dict, Tuple
 
 from web3 import Web3
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -53,8 +53,8 @@ class X402Middleware(BaseHTTPMiddleware):
         self.protected_path = PROTECTED_PATH
         self._web3_connections: dict[str, Web3] = {}
 
-        # ✅ Instance-level replay cache: (payer, nonce) → expiry
-        self._used_nonces: dict[Tuple[str, str], float] = {}
+        # Instance-level nonce store: (payer, nonce) -> expiry
+        self._used_nonces: Dict[Tuple[str, str], float] = {}
 
     def _get_web3_connection(self, network: str) -> tuple[Web3 | None, str | None]:
         """Get Web3 connection with RPC fallback and timeout."""
@@ -96,7 +96,7 @@ class X402Middleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        # 🔥 Fail CLOSED on malformed body
+        # Fail closed on malformed JSON
         try:
             body = await request.body()
             data = json.loads(body.decode("utf-8"))
@@ -135,7 +135,6 @@ class X402Middleware(BaseHTTPMiddleware):
         if not valid:
             return self._create_402_response(reason or "Invalid payment")
 
-        # ✅ Required for settlement
         request.state.payment_payload = payment_payload
         request.state.payment_requirements = selected
         request.state.verify_response = VerifyResponse(
@@ -164,7 +163,7 @@ class X402Middleware(BaseHTTPMiddleware):
             auth = payment_payload.payload.authorization
             now = time.time()
 
-            # 🔐 Replay protection
+            # Replay protection
             nonce = getattr(auth, "nonce", None)
             payer = getattr(auth, "from_", None)
 
@@ -172,40 +171,39 @@ class X402Middleware(BaseHTTPMiddleware):
 
             if nonce and payer:
                 nonce_key = (str(payer), str(nonce))
-
                 expiry = self._used_nonces.get(nonce_key)
 
                 if expiry:
                     if expiry > now:
                         return False, "Replay attack detected"
                     else:
-                        # 🔥 Evict expired entry
+                        # Evict expired entry
                         self._used_nonces.pop(nonce_key, None)
 
-            # ✅ Amount validation
+            # Amount validation
             payment_value = int(auth.value)
             required_value = int(payment_requirements.max_amount_required)
 
             if payment_value < required_value:
                 return False, "Insufficient amount"
 
-            # ✅ Network validation
+            # Network validation
             if payment_payload.network != payment_requirements.network:
                 return False, "Network mismatch"
 
-            # ✅ RPC connectivity
+            # RPC connectivity
             w3, _ = self._get_web3_connection(payment_payload.network)
             if w3 is None:
                 return False, "Network unavailable"
 
-            # 🔥 Opportunistic cleanup (bounded)
+            # Opportunistic cleanup (bounded)
             if len(self._used_nonces) > 1000:
                 now_ts = time.time()
                 for k in list(self._used_nonces.keys())[:100]:
                     if self._used_nonces.get(k, 0) <= now_ts:
                         self._used_nonces.pop(k, None)
 
-            # 🔥 Mark nonce AFTER validation
+            # Mark nonce AFTER validation
             if nonce_key:
                 expires_at = getattr(auth, "validBefore", None)
 
