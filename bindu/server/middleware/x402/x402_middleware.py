@@ -25,7 +25,6 @@ logger = get_logger("bindu.server.middleware.x402")
 
 PROTECTED_PATH = "/"
 PROTECTED_METHOD = "POST"
-WEB3_RPC_TIMEOUT_SECONDS = 10
 SUPPORTED_X402_VERSION = 1
 SUPPORTED_PAYMENT_SCHEME = "exact"
 
@@ -36,7 +35,6 @@ _REPLAY_CACHE: Dict[str, float] = {}
 def _is_replay(nonce_key: str) -> bool:
     """Check if nonce already used WITHOUT mutating cache."""
     now = time.time()
-
     expiry = _REPLAY_CACHE.get(nonce_key)
 
     if expiry is None:
@@ -66,7 +64,7 @@ class X402Middleware(BaseHTTPMiddleware):
         x402_ext: X402AgentExtension | None,
         payment_requirements: list[PaymentRequirements],
     ):
-        """Initialize middleware."""
+        """Initialize x402 middleware with payment configuration."""
         super().__init__(app)
         self.manifest = manifest
         self.x402_ext = x402_ext
@@ -76,7 +74,6 @@ class X402Middleware(BaseHTTPMiddleware):
         self._web3_connections: dict[str, Web3] = {}
 
     def _get_web3_connection(self, network: str):
-        """Get Web3 connection."""
         if network in self._web3_connections:
             return self._web3_connections[network], None
 
@@ -92,7 +89,7 @@ class X402Middleware(BaseHTTPMiddleware):
             return None, str(e)
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        """Handle request with payment enforcement."""
+        """Intercept requests and enforce x402 payment validation."""
         if (
             not self.x402_ext
             or request.url.path != self.protected_path
@@ -138,11 +135,16 @@ class X402Middleware(BaseHTTPMiddleware):
         if not valid:
             return self._create_402_response(reason or "Invalid payment")
 
+        # ✅ FIX: Attach full payment context (CRITICAL)
+        request.state.payment_payload = payment_payload
+        request.state.payment_requirements = selected
         request.state.verify_response = VerifyResponse(
-            is_valid=True, invalid_reason=None
+            is_valid=True,
+            invalid_reason=None,
         )
 
-        return await call_next(request)
+        response = await call_next(request)
+        return response
 
     async def _validate_payment_manually(
         self,
@@ -185,12 +187,12 @@ class X402Middleware(BaseHTTPMiddleware):
             if payment_payload.network != payment_requirements.network:
                 return False, "Network mismatch"
 
-            # ✅ Check RPC connection
+            # ✅ Check RPC
             w3, _ = self._get_web3_connection(payment_payload.network)
             if w3 is None:
                 return False, "Network unavailable"
 
-            # 🔥 Mark nonce used AFTER success
+            # 🔥 Mark nonce AFTER success
             if nonce_key:
                 expires_at = getattr(auth, "validBefore", None)
 
@@ -206,7 +208,6 @@ class X402Middleware(BaseHTTPMiddleware):
             return False, "Validation failed"
 
     def _create_402_response(self, error: str) -> JSONResponse:
-        """Create 402 response."""
         response = x402PaymentRequiredResponse(
             x402_version=x402_VERSION,
             accepts=self._payment_requirements,
