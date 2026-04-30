@@ -53,11 +53,11 @@ class X402Middleware(BaseHTTPMiddleware):
         self.protected_path = PROTECTED_PATH
         self._web3_connections: dict[str, Web3] = {}
 
-        # ✅ Structured nonce store: (payer, nonce) → expiry
+        # ✅ Instance-level replay cache: (payer, nonce) → expiry
         self._used_nonces: dict[Tuple[str, str], float] = {}
 
     def _get_web3_connection(self, network: str) -> tuple[Web3 | None, str | None]:
-        """Get Web3 connection with RPC fallback."""
+        """Get Web3 connection with RPC fallback and timeout."""
         if network in self._web3_connections:
             return self._web3_connections[network], None
 
@@ -69,7 +69,14 @@ class X402Middleware(BaseHTTPMiddleware):
 
         for rpc_url in rpc_urls:
             try:
-                w3 = Web3(Web3.HTTPProvider(rpc_url))
+                w3 = Web3(
+                    Web3.HTTPProvider(
+                        rpc_url,
+                        request_kwargs={
+                            "timeout": app_settings.x402.rpc_timeout_seconds
+                        },
+                    )
+                )
 
                 if w3.is_connected():
                     self._web3_connections[network] = w3
@@ -89,7 +96,7 @@ class X402Middleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        # 🔥 Fail CLOSED (important)
+        # 🔥 Fail CLOSED on malformed body
         try:
             body = await request.body()
             data = json.loads(body.decode("utf-8"))
@@ -157,6 +164,7 @@ class X402Middleware(BaseHTTPMiddleware):
             auth = payment_payload.payload.authorization
             now = time.time()
 
+            # 🔐 Replay protection
             nonce = getattr(auth, "nonce", None)
             payer = getattr(auth, "from_", None)
 
@@ -171,7 +179,7 @@ class X402Middleware(BaseHTTPMiddleware):
                     if expiry > now:
                         return False, "Replay attack detected"
                     else:
-                        # 🔥 Evict stale entry
+                        # 🔥 Evict expired entry
                         self._used_nonces.pop(nonce_key, None)
 
             # ✅ Amount validation
@@ -197,7 +205,7 @@ class X402Middleware(BaseHTTPMiddleware):
                     if self._used_nonces.get(k, 0) <= now_ts:
                         self._used_nonces.pop(k, None)
 
-            # 🔥 Mark nonce AFTER success
+            # 🔥 Mark nonce AFTER validation
             if nonce_key:
                 expires_at = getattr(auth, "validBefore", None)
 
