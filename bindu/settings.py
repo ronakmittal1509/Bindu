@@ -303,6 +303,7 @@ class X402Settings(BaseSettings):
         # "message/stream",  # Uncomment if streaming should require payment
     ]
     replay_ttl_seconds: int = 600
+    rpc_timeout_seconds: int = 10
     # Metadata keys
     meta_status_key: str = "x402.payment.status"
     meta_required_key: str = "x402.payment.required"
