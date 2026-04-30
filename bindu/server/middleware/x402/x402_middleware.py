@@ -14,7 +14,11 @@ from starlette.responses import JSONResponse, Response
 from x402.common import x402_VERSION, find_matching_payment_requirements
 from x402.encoding import safe_base64_decode
 from x402.facilitator import FacilitatorClient, FacilitatorConfig
-from x402.types import PaymentPayload, PaymentRequirements, x402PaymentRequiredResponse
+from x402.types import (
+    PaymentPayload,
+    PaymentRequirements,
+    x402PaymentRequiredResponse,
+)
 
 from bindu.utils.logging import get_logger
 from bindu.extensions.x402 import X402AgentExtension
@@ -74,6 +78,7 @@ class X402Middleware(BaseHTTPMiddleware):
         self._web3_connections: dict[str, Web3] = {}
 
     def _get_web3_connection(self, network: str):
+        """Get Web3 connection with RPC fallback support."""
         if network in self._web3_connections:
             return self._web3_connections[network], None
 
@@ -81,12 +86,21 @@ class X402Middleware(BaseHTTPMiddleware):
         if not rpc_urls:
             return None, "No RPC configured"
 
-        try:
-            w3 = Web3(Web3.HTTPProvider(rpc_urls[0]))
-            self._web3_connections[network] = w3
-            return w3, None
-        except Exception as e:
-            return None, str(e)
+        last_error = None
+
+        for rpc_url in rpc_urls:
+            try:
+                w3 = Web3(Web3.HTTPProvider(rpc_url))
+
+                if w3.is_connected():
+                    self._web3_connections[network] = w3
+                    return w3, None
+
+            except Exception as e:
+                last_error = str(e)
+                continue
+
+        return None, last_error or "All RPCs failed"
 
     async def dispatch(self, request: Request, call_next) -> Response:
         """Intercept requests and enforce x402 payment validation."""
@@ -135,7 +149,7 @@ class X402Middleware(BaseHTTPMiddleware):
         if not valid:
             return self._create_402_response(reason or "Invalid payment")
 
-        # ✅ FIX: Attach full payment context (CRITICAL)
+        # ✅ Attach full payment context (critical for settlement)
         request.state.payment_payload = payment_payload
         request.state.payment_requirements = selected
         request.state.verify_response = VerifyResponse(
@@ -187,19 +201,22 @@ class X402Middleware(BaseHTTPMiddleware):
             if payment_payload.network != payment_requirements.network:
                 return False, "Network mismatch"
 
-            # ✅ Check RPC
+            # ✅ Check RPC connectivity
             w3, _ = self._get_web3_connection(payment_payload.network)
             if w3 is None:
                 return False, "Network unavailable"
 
-            # 🔥 Mark nonce AFTER success
+            # 🔥 Mark nonce used AFTER successful validation
             if nonce_key:
                 expires_at = getattr(auth, "validBefore", None)
 
                 if expires_at:
                     _mark_nonce_used(nonce_key, float(expires_at))
                 else:
-                    _mark_nonce_used(nonce_key, time.time() + 600)
+                    _mark_nonce_used(
+                        nonce_key,
+                        time.time() + app_settings.x402.replay_ttl_seconds,
+                    )
 
             return True, None
 
@@ -208,6 +225,7 @@ class X402Middleware(BaseHTTPMiddleware):
             return False, "Validation failed"
 
     def _create_402_response(self, error: str) -> JSONResponse:
+        """Create HTTP 402 Payment Required response."""
         response = x402PaymentRequiredResponse(
             x402_version=x402_VERSION,
             accepts=self._payment_requirements,
